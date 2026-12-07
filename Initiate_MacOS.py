@@ -1,5 +1,6 @@
 ##### imports #####
 import os
+import re
 import sys
 import time
 import shutil
@@ -10,120 +11,160 @@ import configparser
 from io import StringIO
 from pathlib import Path
 import xml.etree.ElementTree as ET
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+
 import numpy as np
 import pandas as pd
 from PIL import Image
-import keras
-import tensorflow as tf
-tf.get_logger().setLevel('ERROR')
-from tensorflow.keras import layers
-from tensorflow.keras import backend as K
-from scipy.optimize import curve_fit
-import tkinter as tk
-from tkinter import messagebox
 
 ##### config #####
-# config.xml is expected next to this script unless a path is passed:  python Initiate.py /path/to/config.xml
-CONFIG_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent / 'config.xml'
-config = ET.parse(CONFIG_PATH).getroot()
-BASE = Path(config.find('InputPaths/Path1').text.strip()).expanduser()
-PARENT_NAMES = [p.text.strip() for p in config.find('Parents')]
-NAME_TO_ID = {n: i for i, n in enumerate(PARENT_NAMES)}
-NUM_PARENTS = len(PARENT_NAMES)
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else SCRIPT_DIR / 'config.xml'
 
-# Filename tokens that identify each beam condition, in the same order as <Parents> in config.xml.
-BEAM_TOKENS = ['30000.0V_0.09nA', '30000.0V_0.041nA', '30000.0V_0.75nA']
+def read_config():
+    if CONFIG_PATH.exists():
+        return ET.parse(CONFIG_PATH).getroot()
+    return None
 
-# Folder layout (relative to BASE). Edit here if your structure differs.
+_cfg = read_config()
+if _cfg is not None and _cfg.find('InputPaths/Path1') is not None:
+    BASE = Path(_cfg.find('InputPaths/Path1').text.strip()).expanduser()
+else:
+    BASE = SCRIPT_DIR
+
+def run_flag_is_true():
+    cfg = read_config()
+    if cfg is None or cfg.find('Params/Run') is None:
+        return True
+    return cfg.find('Params/Run').text.strip() == 'True'
+
+BEAM_MAP = {'30000.0V_0.09nA':  '30kV_90pA', 
+            '30000.0V_0.041nA': '30kV_41pA', 
+            '30000.0V_0.75nA':  '30kV_754pA'}
+BEAM_NAMES = list(BEAM_MAP.values())
+
 INPUT_DIR = BASE / 'Inputs'
 OUTPUT_DIR = BASE / 'Outputs'
-FOCUSED_DIR = OUTPUT_DIR / 'Focused'            # Outputs/Focused/<beam condition>/
-DEFOCUSED_DIR = OUTPUT_DIR / 'Defocused'        # Outputs/Defocused/<beam condition>/
-UNMATCHED_DIR = OUTPUT_DIR / 'Unmatched'        # images whose filename matches no beam condition
-ERROR_DIR = OUTPUT_DIR / 'Errors'               # images that raised an exception
-MODEL_PATH = BASE / 'UNet_3.1.keras'
+UNMATCHED_DIR = OUTPUT_DIR / 'Unmatched'
+ERROR_DIR = OUTPUT_DIR / 'Errors'
 RUN_CSV = BASE / 'runData.csv'
-FOCAL_FIT_CSV = BASE / 'focal_point_vs_dV_fit_stats.csv'    # output of the analysis script
+FOCAL_FIT_CSV = BASE / 'focal_point_vs_dV_fit_stats.csv'
+MODEL_CANDIDATES = [BASE / 'UNet_3_3.keras', BASE / 'UNet_3.3.keras',
+                    SCRIPT_DIR / 'UNet_3_3.keras', SCRIPT_DIR / 'UNet_3.3.keras']
 
-WD_UM = 4030.        # working distance used by the focal-point model in the analysis script
+WD_UM = 4030.            
+FOCAL_TOL_V = 5.0        
+DV_SIGN = +1             # convention: dV = DV_SIGN * (L2 - L2_focus)
 POLL_SECONDS = 1.0
-IMG_EXT = '.tif'
+IMG_EXT = ('.tif', '.tiff')
 
-for d in [INPUT_DIR, FOCUSED_DIR, DEFOCUSED_DIR, UNMATCHED_DIR, ERROR_DIR]:
+def beam_dir(beam, kind):
+    # kind = 'Focused' or 'Defocused'
+    return OUTPUT_DIR / beam / kind
+
+for d in [INPUT_DIR, UNMATCHED_DIR, ERROR_DIR]:
     d.mkdir(parents=True, exist_ok=True)
-for p in PARENT_NAMES:
-    (FOCUSED_DIR / p).mkdir(exist_ok=True)
-    (DEFOCUSED_DIR / p).mkdir(exist_ok=True)
+for b in BEAM_NAMES:
+    beam_dir(b, 'Focused').mkdir(parents=True, exist_ok=True)
+    beam_dir(b, 'Defocused').mkdir(parents=True, exist_ok=True)
 
-##### custom keras objects #####
-keras.saving.get_custom_objects().clear()
-@keras.saving.register_keras_serializable()
-class Exp_relu(layers.Layer):
-    def __init__(self, leak):
-        super(Exp_relu, self).__init__()
-        self.leak = leak
+##### model #####
+def load_model():
+    import keras
+    import tensorflow as tf
 
-    def call(self, input):
-        return K.maximum(input * tf.exp(input), self.leak)
+    @keras.saving.register_keras_serializable()
+    class Exp_relu(keras.layers.Layer):
+        def __init__(self, leak, **kwargs):
+            super().__init__(**kwargs)
+            self.leak = leak
 
-    def get_config(self):
-        return {'leak': self.leak}
+        def call(self, input):
+            return tf.maximum(input * tf.exp(input), self.leak)
 
-@keras.saving.register_keras_serializable()
-class Img_shift(layers.Layer):
-    def call(self, input):
-        return tf.signal.fftshift(input)
+        def get_config(self):
+            return {'leak': self.leak}
 
-@keras.saving.register_keras_serializable()
-class Inv_img_shift(layers.Layer):
-    def call(self, input):
-        return tf.signal.ifftshift(input)
+    @keras.saving.register_keras_serializable()
+    class Img_shift(keras.layers.Layer):
+        def call(self, input):
+            return tf.signal.fftshift(input)
 
-@keras.saving.register_keras_serializable()
-class Patches(layers.Layer):
-    def __init__(self, patch_size, resize_x, resize_y):
-        super(Patches, self).__init__()
-        self.patch_size = patch_size
-        self.resize_x = resize_x
-        self.resize_y = resize_y
+    @keras.saving.register_keras_serializable()
+    class Inv_img_shift(keras.layers.Layer):
+        def call(self, input):
+            return tf.signal.ifftshift(input)
 
-    def call(self, input):
-        resized = layers.Resizing(self.resize_x, self.resize_y)(input)
-        return keras.ops.image.extract_patches(resized, size=self.patch_size)
+    @keras.saving.register_keras_serializable()
+    class Patches(keras.layers.Layer):
+        def __init__(self, patch_size, resize_x, resize_y, **kwargs):
+            super().__init__(**kwargs)
+            self.patch_size = patch_size
+            self.resize_x = resize_x
+            self.resize_y = resize_y
 
-    def get_config(self):
-        return {'patch_size': self.patch_size, 'resize_x': self.resize_x, 'resize_y': self.resize_y}
+        def call(self, input):
+            resized = keras.layers.Resizing(self.resize_x, self.resize_y)(input)
+            return keras.ops.image.extract_patches(resized, size=self.patch_size)
 
-@keras.saving.register_keras_serializable()
-class Loss(tf.keras.losses.Loss):
-    def call(self, yTrain, pred):
-        error = yTrain - pred
-        var = tf.math.reduce_variance(pred)
-        entropy = K.categorical_crossentropy(pred * K.exp(error * var), yTrain)
-        return entropy
+        def get_config(self):
+            return {'patch_size': self.patch_size, 'resize_x': self.resize_x, 'resize_y': self.resize_y}
 
-##### popup window  #####
+    path = next((p for p in MODEL_CANDIDATES if p.exists()), None)
+    if path is None:
+        raise FileNotFoundError('Model not found. Looked for: ' + ', '.join(str(p) for p in MODEL_CANDIDATES))
+    print(f'Loading model: {path}')
+    return keras.models.load_model(str(path), compile=False)
+
+PARENT_ORDER = BEAM_NAMES   # order of the one-hot 'parent' input (ASSUMED: same as BEAM_NAMES)
+
+def classify(model, path, beam):
+    import keras
+    img_in = next(t for t in model.inputs if len(t.shape) == 4)     # the 'img' input
+    batch, img_h, img_w = (img_in.shape[0] or 1), img_in.shape[1], img_in.shape[2]
+    x = keras.utils.load_img(str(path), color_mode='grayscale', target_size=(img_h, img_w))
+    x = keras.utils.img_to_array(x).astype('float32')
+    x = np.repeat(x[None], batch, axis=0)
+    parent = np.zeros((batch, len(PARENT_ORDER)), dtype='float32')
+    parent[:, PARENT_ORDER.index(beam)] = 1
+    try:
+        out = model({'img': x, 'parent': parent}, training=False)
+    except Exception:
+        out = model([x, parent], training=False)
+    probs = np.asarray(out)[0]
+    return int(np.argmax(probs)), float(probs[0]), float(probs[1])
+
+##### popup window #####
 def output(message):
     try:
+        import tkinter as tk
+        from tkinter import messagebox
         root = tk.Tk()
         root.withdraw()
         root.attributes('-topmost', True)
         messagebox.showinfo("Defocus", message)
         root.destroy()
     except Exception:
-        # Fallback to a native macOS dialog if tkinter is unavailable.
         safe = message.replace('\\', '\\\\').replace('"', '\\"')
         subprocess.run(['osascript', '-e', f'display dialog "{safe}" with title "Defocus" buttons {{"OK"}}'])
 
-##### preprocessing #####
+##### TIFF metadata #####
+def _as_text(v):
+    if isinstance(v, (tuple, list)):
+        v = v[0]
+    if isinstance(v, bytes):
+        v = v.decode('utf-8', errors='replace')
+    return v.strip('\x00').strip()
+
 def read_tiff_meta(path):
     with Image.open(path) as im:
-        ini_text = im.tag_v2.get(34682)
-        xml_root = ET.fromstring(im.tag_v2.get(34683))
+        ini_text = _as_text(im.tag_v2.get(34682))
+        xml_text = _as_text(im.tag_v2.get(34683))
+    xml_root = ET.fromstring(xml_text.encode('utf-8'))
     cfg = configparser.ConfigParser()
     cfg.optionxform = str
     cfg.read_file(StringIO(ini_text))
@@ -134,8 +175,8 @@ def read_tiff_meta(path):
             'Current': float(cfg['IBeam']['BeamCurrent']),
             'L2': float(xml_root.find('Optics/FibL2Voltage').text)}
 
+##### filename parsing #####
 def labeled_offset_from_name(name):
-    # Same parsing as the analysis script: text after 'data_', second '__' field.
     try:
         stem = os.path.splitext(name)[0]
         parts = stem.split('data_')
@@ -144,55 +185,36 @@ def labeled_offset_from_name(name):
     except Exception:
         return np.nan
 
-def periodic_component(image):
-    # Removes boundary discontinuities before the FFT to limit spectral leakage.
-    ny, nx = image.shape
-    v = np.zeros_like(image)
-    v[0, :] = image[-1, :] - image[0, :]
-    v[-1, :] = -v[0, :]
-    v[:, 0] += image[:, -1] - image[:, 0]
-    v[:, -1] -= image[:, -1] - image[:, 0]
-    cy = np.cos(2 * np.pi * np.arange(ny) / ny)[:, None]
-    cx = np.cos(2 * np.pi * np.arange(nx) / nx)[None, :]
-    denom = 2 * (cy + cx - 2)
-    denom[0, 0] = 1
-    s = np.fft.fft2(v) / denom
-    s[0, 0] = 0
-    return image - np.fft.ifft2(s).real
+def is_focused_name(name):
+    toks = os.path.splitext(name)[0].split('__')
+    for i in range(len(toks) - 2):
+        try:
+            if all(float(t) == 0.0 for t in toks[i:i + 3]):
+                return True
+        except ValueError:
+            continue
+    return False
 
-def fft_magnitude(path, meta):
-    with Image.open(path) as im:
-        arr = np.array(im, dtype=np.float32)
-    # normalise by dwell time
-    arr = arr / meta['DwellTime']                     
-    return np.abs(np.fft.fft2(periodic_component(arr))) / arr.size
+def beam_from_name(name):
+    for token, beam in BEAM_MAP.items():
+        if token in name:
+            return beam
+    return None
 
-def radial_energy(mag, meta, edges):
-    ny, nx = mag.shape
-    dx = meta['HFW'] * 1e6 / meta['ResolutionX']
-    fx, fy = np.meshgrid(np.fft.fftfreq(nx, d=dx), np.fft.fftfreq(ny, d=dx))
-    radius = np.sqrt(fx**2 + fy**2).ravel()
-    energy_raw = mag.ravel()**2 * dx**2
-    idx = np.digitize(radius, edges) - 1
-    valid = (radius >= edges[0]) & (radius < edges[-1]) & (radius < 1 / (2 * dx))
-    idx, energy_raw = idx[valid], energy_raw[valid]
-    n_bins = len(edges) - 1
-    counts = np.bincount(idx, minlength=n_bins)
-    sums = np.bincount(idx, weights=energy_raw, minlength=n_bins)
-    energy = np.divide(sums, counts, out=np.full(n_bins, np.nan), where=counts > 0)
-    freq = (edges[:-1] + edges[1:]) / 2
-    # drop the DC bin
-    return energy[1:], freq[1:]                         
-
-##### fitted models from the analysis script #####
-def _row_for_current(table, current):
-    # Pick the Current in the table closest (log scale) to this image's beam current, average over samples.
+##### focal-point model #####
+def nearest_fit_row(table, current):
     cur = pd.to_numeric(table['Current'], errors='coerce')
-    nearest = cur.iloc[(np.log(cur / current)).abs().argmin()]
+    ok = cur.notna() & (cur > 0)
+    cur, table = cur[ok], table[ok]
+    idx = np.abs(np.log(cur.to_numpy() / current)).argmin()
+    nearest = cur.iloc[idx]
+    if max(nearest / current, current / nearest) > 2:
+        print(f'  WARNING: beam current {current:.3g} is >2x from nearest fit-table current {nearest:.3g} '
+              f'(unit mismatch in the Current column?)')
     return table[np.isclose(cur, nearest)].mean(numeric_only=True)
 
 def inverse_dz_to_dV(dz, m, q):
-    """Invert dz = m*dV + q*dV^2, taking the root on the branch through dV = 0."""
+    # Invert dz = m*dV + q*dV^2, taking the root on the branch through dV = 0. #
     if abs(q) < 1e-12:
         return dz / m
     disc = m**2 + 4 * q * dz
@@ -201,43 +223,43 @@ def inverse_dz_to_dV(dz, m, q):
     roots = np.array([(-m + np.sqrt(disc)) / (2 * q), (-m - np.sqrt(disc)) / (2 * q)])
     return float(roots[np.abs(roots).argmin()])
 
-##### running mean of focused L2 per beam condition #####
-class FocusState:
-    def __init__(self):
-        self.n = {p: 0 for p in PARENT_NAMES}
-        self.total = {p: 0.0 for p in PARENT_NAMES}
-        self.paused = {p: False for p in PARENT_NAMES}
-        # Rebuild from images already in the Focused folders so the mean survives restarts.
-        for p in PARENT_NAMES:
-            for f in newest_first(FOCUSED_DIR / p):
-                try:
-                    self.n[p] += 1
-                    self.total[p] += read_tiff_meta(f)['L2']
-                except Exception:
-                    self.n[p] -= 1
-
-    def mean(self, p):
-        return self.total[p] / self.n[p] if self.n[p] else np.nan
-
-    def add_focused(self, p, L2):
-        self.n[p] += 1                 # a focused image resumes the mean if it was paused
-        self.total[p] += L2
-        self.paused[p] = False
-
-    def pause(self, p):
-        self.paused[p] = True          # no updates until the next focused image
+def sign_word(v):
+    if v is None or not np.isfinite(v) or v == 0:
+        return ''
+    return 'positive' if v > 0 else 'negative'
 
 def newest_first(folder):
     files = [f for f in Path(folder).glob('*') if f.suffix.lower() in IMG_EXT and not f.name.startswith('.')]
     return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
 
-##### helpers #####
-def beam_from_name(name):
-    for parent, token in zip(PARENT_NAMES, BEAM_TOKENS):
-        if token in name:
-            return parent
-    return None
+##### running mean of focused L2 per beam condition #####
+class FocusState:
+    def __init__(self):
+        self.n = {b: 0 for b in BEAM_NAMES}
+        self.total = {b: 0.0 for b in BEAM_NAMES}
+        self.paused = {b: False for b in BEAM_NAMES}
+        self.warned_no_ref = {b: False for b in BEAM_NAMES}
+        # Rebuild from images already in the Focused folders so the mean survives restarts.
+        for b in BEAM_NAMES:
+            for f in newest_first(beam_dir(b, 'Focused')):
+                try:
+                    self.total[b] += read_tiff_meta(f)['L2']
+                    self.n[b] += 1
+                except Exception:
+                    pass
 
+    def mean(self, b):
+        return self.total[b] / self.n[b] if self.n[b] else np.nan
+
+    def add_focused(self, b, L2):
+        self.n[b] += 1
+        self.total[b] += L2
+        self.paused[b] = False         # a focused image resumes the mean
+
+    def pause(self, b):
+        self.paused[b] = True          # frozen until the next focused image
+
+##### helpers #####
 def file_is_ready(path):
     s1 = path.stat().st_size
     time.sleep(0.5)
@@ -245,15 +267,42 @@ def file_is_ready(path):
 
 def move_in(src, dest_dir):
     dest = Path(dest_dir) / src.name
+    k = 1
+    while dest.exists():               # never overwrite an existing image
+        dest = Path(dest_dir) / f'{src.stem}_{k}{src.suffix}'
+        k += 1
     shutil.move(str(src), str(dest))
-    os.utime(dest, None)               # mtime = arrival time, so "newest focused" is well defined
+    os.utime(dest, None)               # mtime = arrival time
     return dest
 
+COLUMNS = [
+    'timestamp', 'image', 'beam_condition',
+    'pred_label', 'prob_focused', 'prob_defocused',
+    'saved_folder', 'saved_to',
+    'true_label', 'pred_correct',
+    'current_A', 'L2_V', 'labeled_offset_V',
+    'focal_point_calc_V',               # reference focal L2 = running mean of focused L2 for this beam condition
+    'focal_dz_um', 'focal_pred_offset_V', 'focal_pred_magnitude_V', 'focal_pred_direction',
+    'focal_point_pred_V',               # L2 - dV: where the focal-point model says the focus is
+    'focal_pred_error_V',               # focal_point_pred_V - focal_point_calc_V
+    'focal_close_to_L2',                # |error| <= FOCAL_TOL_V
+    'labeled_direction', 'direction_correct',
+    'offset_error_V',                   # focal_pred_offset_V - labeled_offset_V
+    'running_mean_paused', 'n_focused', 'note']
+
 def append_row(row):
-    pd.DataFrame([row]).to_csv(RUN_CSV, mode='a', index=False, header=not RUN_CSV.exists())
+    df = pd.DataFrame([row]).reindex(columns=COLUMNS)
+    if RUN_CSV.exists():
+        try:
+            old_cols = list(pd.read_csv(RUN_CSV, nrows=0).columns)
+        except Exception:
+            old_cols = None
+        if old_cols != COLUMNS:        
+            RUN_CSV.rename(RUN_CSV.with_name(f'runData_old_{time.strftime("%Y%m%d_%H%M%S")}.csv'))
+    df.to_csv(RUN_CSV, mode='a', index=False, header=not RUN_CSV.exists())
 
 ##### main processing #####
-def process_image(path, model, state, sigma_table, focal_table):
+def process_image(path, model, state, focal_table):
     name = path.name
     beam = beam_from_name(name)
     if beam is None:
@@ -262,78 +311,95 @@ def process_image(path, model, state, sigma_table, focal_table):
         return
 
     meta = read_tiff_meta(path)
+    pred, p_foc, p_def = classify(model, path, beam)         # 0 = focused, 1 = defocused
+    true_def = 0 if is_focused_name(name) else 1
+    labeled_offset = labeled_offset_from_name(name)
+    L2 = meta['L2']
+    ref = state.mean(beam)                              # reference focal L2 *before* this image
+    note = []
 
-    # --- classify (input prep identical to the original script) ---
-    img_h, img_w = model.input_shape[0][1:3]
-    x = tf.keras.utils.load_img(str(path), color_mode='grayscale', target_size=(img_h, img_w))
-    x = np.expand_dims(tf.keras.utils.img_to_array(x) / 255.0, axis=0)
-    parent_onehot = tf.one_hot([NAME_TO_ID[beam]], NUM_PARENTS)
-    probs = model.predict({'img': x, 'parent': parent_onehot}, verbose=0)[0]
-    pred = int(np.argmax(probs))       # 0 = focused, 1 = defocused
-
-    true_defocused = 0 if '__0.0__0.0__0.0__' in name else 1
-    mean_before = state.mean(beam)
-
-    if pred == 0:
-        # ---------- focused ----------
-        move_in(path, FOCUSED_DIR / beam)
-        was_paused = state.paused[beam]
-        state.add_focused(beam, meta['L2'])
-        row.update({'mean_focused_L2_after_V': state.mean(beam), 'n_focused': state.n[beam],
-                    'mean_paused_before': was_paused})
-        print(f'{name}: FOCUSED ({beam}), running mean L2 = {state.mean(beam):.4f} V (n={state.n[beam]})')
+    # focal-point estimate (first-order Einzel-lens model + fitted dz(dV) from the analysis script) #
+    dz = dV = np.nan
+    if np.isfinite(ref):
+        dz = WD_UM * ((ref / L2) ** 2 - 1)              # z = WD*(L2_focus/L2)^2,  dz = z - WD
+        if focal_table is not None:
+            fit = nearest_fit_row(focal_table, meta['Current'])
+            dV = inverse_dz_to_dV(dz, fit['dz/dV (um/V)'], fit['q (um/V^2)'])
+        else:
+            note.append('no focal fit csv')
     else:
-        # ---------- defocused ----------
-        dest = move_in(path, DEFOCUSED_DIR / beam)
-        state.pause(beam)              # running mean frozen until the next focused image
-        row.update({'mean_focused_L2_after_V': state.mean(beam), 'n_focused': state.n[beam],
-                    'mean_paused_before': True})
-        print(f'{name}: DEFOCUSED ({beam}), running mean paused')
+        note.append('no focused reference yet')
 
-        refs = newest_first(FOCUSED_DIR / beam)
-        if not refs or state.n[beam] == 0:
+    focal_pred = L2 - DV_SIGN * dV if np.isfinite(dV) else np.nan
+    focal_err = focal_pred - ref if np.isfinite(focal_pred) else np.nan
+    focal_close = ('Yes' if abs(focal_err) <= FOCAL_TOL_V else 'No') if np.isfinite(focal_err) else 'N/A'
+
+    # direction check: sign of predicted dV vs sign of the offset stated in the image name #
+    lab_dir, pred_dir = sign_word(labeled_offset), sign_word(dV)
+    if true_def == 1 and lab_dir and pred_dir:
+        direction_correct = 'Yes' if lab_dir == pred_dir else 'No'
+    else:
+        direction_correct = 'N/A'                       
+
+    # file it, update the running mean #
+    kind = 'Defocused' if pred else 'Focused'
+    paused_before = state.paused[beam]
+    dest = move_in(path, beam_dir(beam, kind))
+    if pred == 0:
+        state.add_focused(beam, L2)
+        print(f'{name}: FOCUSED ({beam}), mean L2 = {state.mean(beam):.4f} V (n={state.n[beam]})')
+    else:
+        state.pause(beam)
+        print(f'{name}: DEFOCUSED ({beam}), running mean paused; dV = {dV:.3f} V' if np.isfinite(dV)
+              else f'{name}: DEFOCUSED ({beam}), running mean paused')
+        if not np.isfinite(ref) and not state.warned_no_ref[beam]:
+            state.warned_no_ref[beam] = True
             output(f'{beam}\n{name}\n\nClassified as DEFOCUSED, but there is no focused image yet for this '
                    f'beam condition, so the defocus cannot be quantified.')
-        else:
-            foc_path = refs[0]
-            foc_meta = read_tiff_meta(foc_path)
-            L2_focus = state.mean(beam)
 
-            # dz from the first-order Einzel-lens model used in the analysis script:
-            # z = WD * (L2_focus / L2)^2, dz = z - WD.
-            dz = WD_UM * ((L2_focus / meta['L2'])**2 - 1)
-            fit = _row_for_current(focal_table, meta['Current'])
-            dV = inverse_dz_to_dV(dz, fit['dz/dV (um/V)'], fit['q (um/V^2)'])
+    append_row({
+        'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'), 'image': name, 'beam_condition': beam,
+        'pred_label': kind, 'prob_focused': p_foc, 'prob_defocused': p_def,
+        'saved_folder': kind, 'saved_to': str(dest.parent.relative_to(BASE)),
+        'true_label': 'Defocused' if true_def else 'Focused',
+        'pred_correct': 'Yes' if pred == true_def else 'No',
+        'current_A': meta['Current'], 'L2_V': L2, 'labeled_offset_V': labeled_offset,
+        'focal_point_calc_V': ref,
+        'focal_dz_um': dz, 'focal_pred_offset_V': dV,
+        'focal_pred_magnitude_V': abs(dV) if np.isfinite(dV) else np.nan, 'focal_pred_direction': pred_dir,
+        'focal_point_pred_V': focal_pred, 'focal_pred_error_V': focal_err, 'focal_close_to_L2': focal_close,
+        'labeled_direction': lab_dir, 'direction_correct': direction_correct,
+        'offset_error_V': dV - labeled_offset if np.isfinite(dV) and np.isfinite(labeled_offset) else np.nan,
+        'running_mean_paused': paused_before, 'n_focused': state.n[beam], 'note': '; '.join(note)})
 
-    row = {'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'), 'image': name, 'beam_condition': beam,
-               'pred': pred, 'pred_label': 'defocused' if pred else 'focused',
-               'prob_focused': float(probs[0]), 'prob_defocused': float(probs[1]),
-               'true_label': true_defocused, 'correct': 'Yes' if pred == true_defocused else 'No',
-               'labeled_offset_V': labeled_offset_from_name(name), 'L2_V': meta['L2'],
-               'mean_focused_L2_before_V': mean_before, 'Offset': dV}
+def main():
+    model = load_model()
+    if FOCAL_FIT_CSV.exists():
+        focal_table = pd.read_csv(FOCAL_FIT_CSV)
+    else:
+        focal_table = None
+        print(f'WARNING: {FOCAL_FIT_CSV.name} not found in {BASE}; focal-point columns will be blank.')
+    state = FocusState()
+    print(f'Watching {INPUT_DIR}  (Ctrl-C to stop)')
 
-    append_row(row)
+    try:
+        while run_flag_is_true():
+            pending = sorted(f for f in INPUT_DIR.iterdir()
+                             if f.is_file() and f.suffix.lower() in IMG_EXT and not f.name.startswith('.'))
+            if not pending:
+                time.sleep(POLL_SECONDS)
+                continue
+            for path in pending:
+                try:
+                    if not file_is_ready(path):
+                        continue
+                    process_image(path, model, state, focal_table)
+                except Exception:
+                    traceback.print_exc()
+                    if path.exists():
+                        move_in(path, ERROR_DIR)
+    except KeyboardInterrupt:
+        print('Stopped.')
 
 if __name__ == "__main__":
-    model = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
-    focal_table = pd.read_csv(FOCAL_FIT_CSV)
-    state = FocusState()
-
-    while True:
-        # Re-read the run flag each pass so setting <Run>False</Run> stops the loop.
-        if ET.parse(CONFIG_PATH).getroot().find('Params/Run').text.strip() != 'True':
-            break
-        pending = sorted(f for f in INPUT_DIR.iterdir()
-                         if f.is_file() and f.suffix.lower() in IMG_EXT and not f.name.startswith('.'))
-        if not pending:
-            time.sleep(POLL_SECONDS)
-            continue
-        for path in pending:
-            try:
-                if not file_is_ready(path):
-                    continue
-                process_image(path, model, state, focal_table)
-            except Exception:
-                traceback.print_exc()
-                if path.exists():
-                    move_in(path, ERROR_DIR)
+    main()
