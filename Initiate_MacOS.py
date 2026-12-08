@@ -11,6 +11,7 @@ import configparser
 from io import StringIO
 from pathlib import Path
 import xml.etree.ElementTree as ET
+import json
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -52,13 +53,13 @@ OUTPUT_DIR = BASE / 'Outputs'
 UNMATCHED_DIR = OUTPUT_DIR / 'Unmatched'
 ERROR_DIR = OUTPUT_DIR / 'Errors'
 RUN_CSV = BASE / 'runData.csv'
-FOCAL_FIT_CSV = BASE / 'focal_point_vs_dV_fit_stats.csv'
+FOCAL_ALL_MEANS_CSV = BASE / 'focal_point_all_means.csv'
 MODEL_CANDIDATES = [BASE / 'UNet_3_3.keras', BASE / 'UNet_3.3.keras',
                     SCRIPT_DIR / 'UNet_3_3.keras', SCRIPT_DIR / 'UNet_3.3.keras']
+STATE_JSON = BASE / 'focus_state.json'
 
 WD_UM = 4030.            
 FOCAL_TOL_V = 5.0        
-DV_SIGN = +1             # convention: dV = DV_SIGN * (L2 - L2_focus)
 POLL_SECONDS = 1.0
 IMG_EXT = ('.tif', '.tiff')
 
@@ -202,31 +203,10 @@ def beam_from_name(name):
     return None
 
 ##### focal-point model #####
-def nearest_fit_row(table, current):
-    cur = pd.to_numeric(table['Current'], errors='coerce')
-    ok = cur.notna() & (cur > 0)
-    cur, table = cur[ok], table[ok]
-    idx = np.abs(np.log(cur.to_numpy() / current)).argmin()
-    nearest = cur.iloc[idx]
-    if max(nearest / current, current / nearest) > 2:
-        print(f'  WARNING: beam current {current:.3g} is >2x from nearest fit-table current {nearest:.3g} '
-              f'(unit mismatch in the Current column?)')
-    return table[np.isclose(cur, nearest)].mean(numeric_only=True)
-
-def inverse_dz_to_dV(dz, m, q):
-    # Invert dz = m*dV + q*dV^2, taking the root on the branch through dV = 0. #
-    if abs(q) < 1e-12:
-        return dz / m
-    disc = m**2 + 4 * q * dz
-    if disc < 0:                       # dz outside the range the fit can produce: use the vertex
-        return -m / (2 * q)
-    roots = np.array([(-m + np.sqrt(disc)) / (2 * q), (-m - np.sqrt(disc)) / (2 * q)])
-    return float(roots[np.abs(roots).argmin()])
-
-def sign_word(v):
-    if v is None or not np.isfinite(v) or v == 0:
-        return ''
-    return 'positive' if v > 0 else 'negative'
+def predict_dV(dz, mean_slope):
+    if not np.isfinite(dz) or not np.isfinite(mean_slope) or mean_slope == 0:
+        return np.nan
+    return dz / mean_slope
 
 def newest_first(folder):
     files = [f for f in Path(folder).glob('*') if f.suffix.lower() in IMG_EXT and not f.name.startswith('.')]
@@ -235,29 +215,62 @@ def newest_first(folder):
 ##### running mean of focused L2 per beam condition #####
 class FocusState:
     def __init__(self):
-        self.n = {b: 0 for b in BEAM_NAMES}
-        self.total = {b: 0.0 for b in BEAM_NAMES}
         self.paused = {b: False for b in BEAM_NAMES}
-        self.warned_no_ref = {b: False for b in BEAM_NAMES}
-        # Rebuild from images already in the Focused folders so the mean survives restarts.
+        self.L2s = {b: {} for b in BEAM_NAMES}     # filename -> L2
+        self.bad = set()
+        self._load()
+        self.refresh(verbose=True)
+
+    def _load(self):
+        if not STATE_JSON.exists():
+            return
+        try:
+            data = json.loads(STATE_JSON.read_text())
+            for b in BEAM_NAMES:
+                self.L2s[b] = {k: float(v) for k, v in data.get('L2s', {}).get(b, {}).items()}
+                self.paused[b] = bool(data.get('paused', {}).get(b, False))
+            print(f'Loaded saved state from {STATE_JSON.name}')
+        except Exception as e:
+            print(f'WARNING: could not read {STATE_JSON.name} ({e}); rebuilding from Focused folders')
+
+    def _save(self):
+        tmp = STATE_JSON.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'L2s': self.L2s, 'paused': self.paused}))
+        tmp.replace(STATE_JSON)
+
+    def refresh(self, verbose=False):
+        changed = False
         for b in BEAM_NAMES:
             for f in newest_first(beam_dir(b, 'Focused')):
+                if f.name in self.L2s[b] or (b, f.name) in self.bad:
+                    continue
                 try:
-                    self.total[b] += read_tiff_meta(f)['L2']
-                    self.n[b] += 1
-                except Exception:
-                    pass
+                    self.L2s[b][f.name] = read_tiff_meta(f)['L2']
+                    changed = True
+                except Exception as e:
+                    self.bad.add((b, f.name))
+                    print(f'  WARNING: could not read L2 from {f} ({type(e).__name__}: {e})')
+            if verbose:
+                print(f'  {b}: {self.n[b]} focused images, mean L2 = {self.mean(b):.4f} V')
+        if changed:
+            self._save()
+
+    @property
+    def n(self):
+        return {b: len(self.L2s[b]) for b in BEAM_NAMES}
 
     def mean(self, b):
-        return self.total[b] / self.n[b] if self.n[b] else np.nan
+        v = list(self.L2s[b].values())
+        return sum(v) / len(v) if v else np.nan
 
-    def add_focused(self, b, L2):
-        self.n[b] += 1
-        self.total[b] += L2
-        self.paused[b] = False         # a focused image resumes the mean
+    def add_focused(self, b, L2, name):
+        self.L2s[b][name] = L2
+        self.paused[b] = False
+        self._save()
 
     def pause(self, b):
-        self.paused[b] = True          # frozen until the next focused image
+        self.paused[b] = True
+        self._save()
 
 ##### helpers #####
 def file_is_ready(path):
@@ -282,12 +295,11 @@ COLUMNS = [
     'true_label', 'pred_correct',
     'current_A', 'L2_V', 'labeled_offset_V',
     'focal_point_calc_V',               # reference focal L2 = running mean of focused L2 for this beam condition
-    'focal_dz_um', 'focal_pred_offset_V', 'focal_pred_magnitude_V', 'focal_pred_direction',
+    'focal_dz_um', 'focal_pred_offset_V', 'focal_pred_magnitude_V',
     'focal_point_pred_V',               # L2 - dV: where the focal-point model says the focus is
     'focal_pred_error_V',               # focal_point_pred_V - focal_point_calc_V
     'focal_close_to_L2',                # |error| <= FOCAL_TOL_V
-    'labeled_direction', 'direction_correct',
-    'offset_error_V',                   # focal_pred_offset_V - labeled_offset_V
+    'offset_error_V',                   # focal_pred_offset_V - (L2 - focal_point_calc_V), same as the validation script
     'running_mean_paused', 'n_focused', 'note']
 
 def append_row(row):
@@ -302,7 +314,7 @@ def append_row(row):
     df.to_csv(RUN_CSV, mode='a', index=False, header=not RUN_CSV.exists())
 
 ##### main processing #####
-def process_image(path, model, state, focal_table):
+def process_image(path, model, state, mean_slope):
     name = path.name
     beam = beam_from_name(name)
     if beam is None:
@@ -318,44 +330,26 @@ def process_image(path, model, state, focal_table):
     ref = state.mean(beam)                              # reference focal L2 *before* this image
     note = []
 
-    # focal-point estimate (first-order Einzel-lens model + fitted dz(dV) from the analysis script) #
+    # focal-point estimate (validated first-order Einzel-lens model, dV = dz / mean slope), defocused images only #
     dz = dV = np.nan
-    if np.isfinite(ref):
+    if pred == 1:
         dz = WD_UM * ((ref / L2) ** 2 - 1)              # z = WD*(L2_focus/L2)^2,  dz = z - WD
-        if focal_table is not None:
-            fit = nearest_fit_row(focal_table, meta['Current'])
-            dV = inverse_dz_to_dV(dz, fit['dz/dV (um/V)'], fit['q (um/V^2)'])
-        else:
-            note.append('no focal fit csv')
-    else:
-        note.append('no focused reference yet')
+        dV = predict_dV(dz, mean_slope)
 
-    focal_pred = L2 - DV_SIGN * dV if np.isfinite(dV) else np.nan
+    focal_pred = L2 - dV if np.isfinite(dV) else np.nan
     focal_err = focal_pred - ref if np.isfinite(focal_pred) else np.nan
     focal_close = ('Yes' if abs(focal_err) <= FOCAL_TOL_V else 'No') if np.isfinite(focal_err) else 'N/A'
-
-    # direction check: sign of predicted dV vs sign of the offset stated in the image name #
-    lab_dir, pred_dir = sign_word(labeled_offset), sign_word(dV)
-    if true_def == 1 and lab_dir and pred_dir:
-        direction_correct = 'Yes' if lab_dir == pred_dir else 'No'
-    else:
-        direction_correct = 'N/A'                       
 
     # file it, update the running mean #
     kind = 'Defocused' if pred else 'Focused'
     paused_before = state.paused[beam]
     dest = move_in(path, beam_dir(beam, kind))
     if pred == 0:
-        state.add_focused(beam, L2)
+        state.add_focused(beam, L2, dest.name)
         print(f'{name}: FOCUSED ({beam}), mean L2 = {state.mean(beam):.4f} V (n={state.n[beam]})')
     else:
         state.pause(beam)
-        print(f'{name}: DEFOCUSED ({beam}), running mean paused; dV = {dV:.3f} V' if np.isfinite(dV)
-              else f'{name}: DEFOCUSED ({beam}), running mean paused')
-        if not np.isfinite(ref) and not state.warned_no_ref[beam]:
-            state.warned_no_ref[beam] = True
-            output(f'{beam}\n{name}\n\nClassified as DEFOCUSED, but there is no focused image yet for this '
-                   f'beam condition, so the defocus cannot be quantified.')
+        print(f'{name}: DEFOCUSED ({beam}), running mean paused; dV = {dV:.3f} V')
 
     append_row({
         'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'), 'image': name, 'beam_condition': beam,
@@ -366,24 +360,30 @@ def process_image(path, model, state, focal_table):
         'current_A': meta['Current'], 'L2_V': L2, 'labeled_offset_V': labeled_offset,
         'focal_point_calc_V': ref,
         'focal_dz_um': dz, 'focal_pred_offset_V': dV,
-        'focal_pred_magnitude_V': abs(dV) if np.isfinite(dV) else np.nan, 'focal_pred_direction': pred_dir,
+        'focal_pred_magnitude_V': abs(dV) if np.isfinite(dV) else np.nan,
         'focal_point_pred_V': focal_pred, 'focal_pred_error_V': focal_err, 'focal_close_to_L2': focal_close,
-        'labeled_direction': lab_dir, 'direction_correct': direction_correct,
-        'offset_error_V': dV - labeled_offset if np.isfinite(dV) and np.isfinite(labeled_offset) else np.nan,
+        'offset_error_V': dV - (L2 - ref) if np.isfinite(dV) else np.nan,
         'running_mean_paused': paused_before, 'n_focused': state.n[beam], 'note': '; '.join(note)})
 
 def main():
     model = load_model()
-    if FOCAL_FIT_CSV.exists():
-        focal_table = pd.read_csv(FOCAL_FIT_CSV)
-    else:
-        focal_table = None
-        print(f'WARNING: {FOCAL_FIT_CSV.name} not found in {BASE}; focal-point columns will be blank.')
+    mean_slope = pd.read_csv(FOCAL_ALL_MEANS_CSV)['dz/dV (um/V)'].iloc[0]
     state = FocusState()
     print(f'Watching {INPUT_DIR}  (Ctrl-C to stop)')
 
+    was_paused = False
     try:
-        while run_flag_is_true():
+        while True:
+            if not run_flag_is_true():
+                if not was_paused:
+                    print('Paused (Run is not True in config.xml). State is kept; set it back to True to resume.')
+                    was_paused = True
+                time.sleep(POLL_SECONDS)
+                continue
+            if was_paused:
+                print('Resumed.')
+                was_paused = False
+            state.refresh()
             pending = sorted(f for f in INPUT_DIR.iterdir()
                              if f.is_file() and f.suffix.lower() in IMG_EXT and not f.name.startswith('.'))
             if not pending:
@@ -393,7 +393,7 @@ def main():
                 try:
                     if not file_is_ready(path):
                         continue
-                    process_image(path, model, state, focal_table)
+                    process_image(path, model, state, mean_slope)
                 except Exception:
                     traceback.print_exc()
                     if path.exists():
@@ -403,3 +403,46 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+'''
+##### plottig for focal point predictive accuracy #####
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+d = pd.read_csv('/mnt/user-data/uploads/runData_f331d7.csv')
+n_raw = len(d)
+d = d.drop_duplicates(subset='image')                      # duplicate image names
+d = d.dropna(subset=['beam_condition'])                    # unmatched rows
+d = d[d['pred_correct'] == 'Yes'].copy()                   # classifier false predictions
+d['Empirical Offset'] = d['L2_V'] - d['focal_point_calc_V']
+d['Predicted dV (V)'] = d['focal_pred_offset_V']
+d['Current'] = d['current_A']
+d = d.dropna(subset=['Empirical Offset', 'Predicted dV (V)'])
+
+mae = (d['Predicted dV (V)'] - d['Empirical Offset']).abs().mean()
+
+fig, ax = plt.subplots(figsize=(7, 10))
+palette = sns.color_palette('cool', n_colors=d['Current'].nunique())
+
+for color, (current, g) in zip(palette, d.groupby('Current')):
+    ax.scatter(g['Empirical Offset'], g['Predicted dV (V)'], color=color, s=30, alpha=0.75, label=f'{current} (n={len(g)})')
+
+limits = [min(d['Empirical Offset'].min(), d['Predicted dV (V)'].min()),
+          max(d['Empirical Offset'].max(), d['Predicted dV (V)'].max())]
+
+ax.plot(limits, limits, 'k-.', lw=1.5, label='1:1')
+
+ax.set_xlabel('Empirical L2 Offset (V)')
+ax.set_ylabel('Predicted dV (V)')
+ax.set_title('Predicted vs. Empirical L2 Offset: Full Alignment Workflow')
+ax.grid(alpha=0.25)
+ax.legend(title=f'Current (N={len(d)})\nMean abs. error = {mae:.2f} V')
+ax.set_aspect('equal', adjustable='box')
+
+fig.tight_layout()
+fig.savefig('/mnt/user-data/outputs/Predicted_vs_Empirical_dV_f331d7.jpeg', bbox_inches='tight')
+plt.close(fig)
+print(n_raw, len(d), d.groupby('Current').size().to_dict(), round(mae, 3),
+      round((d['Predicted dV (V)'] - d['Empirical Offset']).mean(), 3))
+'''

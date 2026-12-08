@@ -389,7 +389,7 @@ class SampNorm():
             self.df.loc[g.index, 'Focal Point (um)'] = 1 / (C * (g['L2'] / g['Voltage'])**2)
 
         for _, g in self.df.groupby(['Sample', 'Current', 'File']):
-            z_focused = g.loc[g['Labeled Offset'] == 0, 'Focal Point (um)'].iloc[0]
+            z_focused = g.loc[g['Labeled Offset'] == 0, 'Focal Point (um)'].mean()
             self.df.loc[g.index, 'Focal Point Differential (um)'] = g['Focal Point (um)'] - z_focused
 
         return self.df
@@ -418,8 +418,17 @@ class SampNorm():
                         'RMSE (um)': np.sqrt(np.mean(res**2))})
 
         self.focal_table = pd.DataFrame(rows)
+
+        mean_slopes = (self.focal_table.groupby('Current', as_index=False)['dz/dV (um/V)'].mean())
+        mean_slopes['Sample'] = 'Mean'
+        self.focal_table = pd.concat([self.focal_table, mean_slopes], ignore_index=True)
         self.focal_table.to_csv(path + outputs + '/focal_point_vs_dV_fit_stats.csv', index=False)
- 
+            
+
+        all_means = pd.DataFrame([{'Current': 'All', 'Sample': 'All Means', 'dz/dV (um/V)': 
+                                   (self.focal_table.loc[self.focal_table['Sample'] == 'Mean', 'dz/dV (um/V)'].mean())}])
+        all_means.to_csv(path + outputs + '/focal_point_all_means.csv', index=False)
+          
     def run(self):
         self.df = self.SampleNormalized()
         self.fit_Kf()
@@ -699,6 +708,8 @@ class BeamPlotter:
         plt.close(fig)
 
     def plot_focal_point_vs_dV(self):
+        all_means = pd.read_csv(self.output_path + '/focal_point_all_means.csv')
+
         d = self.df.copy()
         d['dV'] = pd.to_numeric(d['Empirical Offset'], errors='coerce')
         d = d[d['Labeled Offset'] != 0].dropna(subset=['dV', 'Focal Point Differential (um)'])
@@ -710,13 +721,25 @@ class BeamPlotter:
 
         fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 4 * nrows), squeeze=False)
         for ax, current in zip(axes.flat, currents):
+            amin, amax = [], []
             for color, (sample, g) in zip(palette, d[d['Current'] == current].groupby('Sample')):
                 ax.scatter(g['dV'], g['Focal Point Differential (um)'], color=color, alpha=0.75, s=35, label=sample)
                 fit = fits[(fits['Sample'] == sample) & (fits['Current'] == current)]
                 if len(fit) == 0:
                     continue
-                V = np.linspace(g['dV'].min(), g['dV'].max(), 200)
-                ax.plot(V, fit['dz/dV (um/V)'].iloc[0] * V + fit['q (um/V^2)'].iloc[0] * V**2, color=color, lw=1.5)
+            
+                V = np.linspace(g['dV'].min(), g['dV'].max(), 200)  
+                amin.append(g['dV'].min())
+                amax.append(g['dV'].max())
+                ax.plot(V, fit['dz/dV (um/V)'].iloc[0] * V, color=color, lw=1.5)
+
+            V = np.linspace(min(amin), max(amax), 200) 
+            mean_slope = fits[fits['Current'] == current]['dz/dV (um/V)'].mean()
+            ax.plot(V, mean_slope * V, 'k--', lw=1.5, label='Mean', color = 'darkturquoise')
+
+            all_mean = all_means['dz/dV (um/V)'].iloc[0]
+            ax.plot(V, all_mean * V, 'k-.', lw=1.5, label='Mean of Means', color = 'magenta')
+
             ax.set_title('Current = ' + str(current))
             ax.legend(title='Sample')
             ax.grid(alpha=0.25)
